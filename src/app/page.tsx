@@ -1,14 +1,23 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HistoricalPatternsPanel } from "@/components/HistoricalPatternsPanel";
 import { TacticalZoneMap } from "@/components/TacticalZoneMap";
 import { DEMO_SCENARIOS } from "@/lib/demo-scenarios";
 import {
   evaluateEventSequence,
+  type CameraEvent,
+  type ThreatAssessment,
   type ThreatLevel,
   type TriggeredAction,
 } from "@/lib/threat-scoring";
+
+interface TriageBrief {
+  summary: string;
+  recommendedAction: string;
+  confidenceNote: string;
+  source: "llm" | "deterministic-fallback";
+}
 
 const STEP_INTERVAL_MS = 1500;
 const SCENARIO_LETTERS = ["A", "B", "C"] as const;
@@ -114,6 +123,12 @@ export default function CommandCenterPage() {
   );
   const [visibleCount, setVisibleCount] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [triageBrief, setTriageBrief] = useState<TriageBrief | null>(null);
+  const [triageLoading, setTriageLoading] = useState<boolean>(false);
+  const [triageError, setTriageError] = useState<string | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const lastAutoTriggerKeyRef = useRef<string | null>(null);
 
   const selectedScenario = useMemo(
     () =>
@@ -166,10 +181,112 @@ export default function CommandCenterPage() {
   const arcCircumference = Math.PI * arcRadius;
   const arcOffset = arcCircumference * (1 - assessment.riskScore / 100);
 
+  const clearTriageState = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    lastAutoTriggerKeyRef.current = null;
+    setTriageBrief(null);
+    setTriageLoading(false);
+    setTriageError(null);
+  }, []);
+
+  const requestTriageBrief = useCallback(
+    async (
+      eventsToEvaluate: CameraEvent[],
+      assessmentToEvaluate: ThreatAssessment,
+      title: string,
+    ) => {
+      if (eventsToEvaluate.length === 0) return;
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setTriageLoading(true);
+      setTriageError(null);
+
+      try {
+        const response = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            events: eventsToEvaluate,
+            assessment: assessmentToEvaluate,
+            scenarioTitle: title,
+          }),
+          signal: controller.signal,
+        });
+
+        const payload = (await response.json()) as
+          | TriageBrief
+          | { error?: string };
+
+        if (!response.ok) {
+          const message =
+            "error" in payload && typeof payload.error === "string"
+              ? payload.error
+              : `Triage request failed (${response.status}).`;
+          throw new Error(message);
+        }
+
+        if (!controller.signal.aborted) {
+          setTriageBrief(payload as TriageBrief);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (!controller.signal.aborted) {
+          setTriageError(
+            err instanceof Error
+              ? err.message
+              : "Failed to synthesize incident triage brief.",
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setTriageLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (
+      visibleEvents.length > 0 &&
+      (assessment.threatLevel === "LEVEL_2_DETERRENCE" ||
+        assessment.threatLevel === "LEVEL_3_CRITICAL")
+    ) {
+      const triggerKey = `${selectedScenario.id}:${assessment.threatLevel}`;
+      if (lastAutoTriggerKeyRef.current !== triggerKey) {
+        lastAutoTriggerKeyRef.current = triggerKey;
+        void requestTriageBrief(
+          visibleEvents,
+          assessment,
+          selectedScenario.name,
+        );
+      }
+    }
+  }, [
+    assessment,
+    requestTriageBrief,
+    selectedScenario.id,
+    selectedScenario.name,
+    visibleEvents,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   const handleSelectScenario = (scenarioId: string) => {
     setIsPlaying(false);
     setSelectedScenarioId(scenarioId);
     setVisibleCount(0);
+    clearTriageState();
   };
 
   const handleRunOrPause = () => {
@@ -178,6 +295,7 @@ export default function CommandCenterPage() {
       return;
     }
     if (visibleCount === 0 || visibleCount >= totalEvents) {
+      clearTriageState();
       setVisibleCount(1);
     }
     setIsPlaying(true);
@@ -186,6 +304,7 @@ export default function CommandCenterPage() {
   const handleReset = () => {
     setIsPlaying(false);
     setVisibleCount(0);
+    clearTriageState();
   };
 
   const playbackStatusLabel = isPlaying
@@ -569,6 +688,101 @@ export default function CommandCenterPage() {
                       </div>
                     );
                   })
+                )}
+              </div>
+            </section>
+
+            {/* AI Incident Triage Brief */}
+            <section
+              aria-label="AI incident triage brief"
+              className="bg-[#0b111d] border border-slate-800 rounded-sm overflow-hidden"
+            >
+              <div className="px-3.5 py-2.5 border-b border-slate-800 bg-[#0d1524] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[11px] font-mono uppercase tracking-wider text-slate-200">
+                    AI INCIDENT TRIAGE BRIEF
+                  </h2>
+                  {triageBrief && (
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded-sm border ${
+                        triageBrief.source === "llm"
+                          ? "bg-emerald-950/80 border-emerald-500/60 text-emerald-200"
+                          : "bg-amber-950/70 border-amber-500/50 text-amber-200"
+                      }`}
+                    >
+                      {triageBrief.source === "llm"
+                        ? "● LLM GROUNDED"
+                        : "◆ EDGE FALLBACK ENGINE"}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={visibleEvents.length === 0 || triageLoading}
+                  onClick={() =>
+                    void requestTriageBrief(
+                      visibleEvents,
+                      assessment,
+                      selectedScenario.name,
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-sm border border-sky-500/60 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-45 disabled:cursor-not-allowed text-sky-200 text-[10px] font-mono uppercase tracking-wider transition-colors cursor-pointer"
+                >
+                  {triageLoading ? "Synthesizing…" : "Generate AI Brief"}
+                </button>
+              </div>
+
+              <div className="p-3 space-y-2.5" aria-live="polite">
+                {triageLoading && (
+                  <div className="p-3 rounded-sm border border-sky-500/40 bg-[#070b13] text-xs font-mono text-sky-300">
+                    SYNTHESIZING GROUNDED BRIEF FROM EDGE TELEMETRY…
+                  </div>
+                )}
+
+                {triageError && !triageLoading && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-sm border border-red-500/70 bg-red-950/40 text-xs font-mono text-red-200"
+                  >
+                    {triageError}
+                  </div>
+                )}
+
+                {!triageLoading && !triageError && triageBrief && (
+                  <div className="space-y-2.5">
+                    <div className="p-2.5 rounded-sm bg-[#070b13] border border-slate-800">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                        Behavioral Assessment
+                      </div>
+                      <p className="text-xs text-slate-100 mt-1 leading-relaxed">
+                        {triageBrief.summary}
+                      </p>
+                    </div>
+
+                    <div className="p-2.5 rounded-sm bg-[#070b13] border border-slate-800">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-amber-300">
+                        Recommended Action
+                      </div>
+                      <p className="text-xs text-slate-100 mt-1 leading-relaxed">
+                        {triageBrief.recommendedAction}
+                      </p>
+                    </div>
+
+                    <div className="px-2.5 py-2 rounded-sm bg-slate-900/70 border border-slate-800 text-[11px] font-mono text-slate-300 leading-snug">
+                      {triageBrief.confidenceNote}
+                    </div>
+                  </div>
+                )}
+
+                {!triageLoading && !triageError && !triageBrief && (
+                  <div className="p-3 rounded-sm border border-dashed border-slate-800 bg-[#070b13]">
+                    <p className="text-xs font-mono text-slate-400 leading-relaxed">
+                      Auto-generates at LEVEL 2 / LEVEL 3, or press
+                      &quot;Generate AI Brief&quot; after ingesting at least one
+                      telemetry event.
+                    </p>
+                  </div>
                 )}
               </div>
             </section>
